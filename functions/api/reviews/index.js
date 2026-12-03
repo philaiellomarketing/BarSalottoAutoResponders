@@ -368,7 +368,7 @@ function lengthTarget(review) {
 }
 
 // Phrasing Phil never used before 2025 and that reads as AI.
-const AI_TELLS = /—|\bgenuinely\b|\btruly\b|made our day|means the world|exactly why we (?:love|do)|warmed (?:all of )?our hearts|\bhighlight\b|\bthrilled\b|\bdelighted\b|\bculinary\b|\belevate/i;
+const AI_TELLS = /—|\bgenuinely\b|\btruly\b|made our day|means the world|exactly why we (?:love|do)|warmed (?:all of )?our hearts|\bhighlight\b|\bthrilled\b|\bdelighted\b|\bculinary\b|\belevate|let['’]?s talk|that['’]?s not who we are/i;
 
 // Phil's real opener / closer inventory for positive reviews, weighted by how often he uses each.
 const OPENERS = [
