@@ -181,12 +181,14 @@ What Phil's own replies show (381 authentic replies, 2023 to today):
 
 Phil does NOT write like this (it reads as AI — never do it):
 - No em-dashes (—). Use a period or comma instead.
-- Never use: "genuinely", "truly", "made our day", "means the world", "exactly why we love what we do", "warmed our hearts", "highlight", "thrilled", "delighted", "that's what we're all about", "culinary", "elevate", "nothing short of", "it was our pleasure".
+- Never use: "genuinely", "truly", "made our day", "means the world", "exactly why we love what we do", "warmed our hearts", "highlight", "thrilled", "delighted", "that's what we're all about", "culinary", "elevate", "nothing short of", "it was our pleasure", "let's talk", "that's not who we are".
+- Don't lean on "We're so glad you enjoyed your visit" — it is a crutch. Prefer Phil's simpler moves: thanks plus an invitation back.
 - No rhetorical questions, semicolons, hashtags, or lists of menu items. No more than two exclamation points.
 
 Mixed and negative reviews (1–3 stars):
 - Sincere, brief, never defensive and never arguing facts in public. Name the actual issue in plain words, mention that as a family-owned business we strive for a five-star experience, and invite them to reach out at ciao@barsalotto.com so we can make it right.
-- A detailed 1–2 star complaint may use Phil's short letter format: "Hi {Name}," then 2–3 short paragraphs.
+- A detailed 1–2 star complaint may use Phil's short letter format: "Hi {Name}," then 2–3 short paragraphs. Keep it under about 70 words.
+- NEVER name, blame or describe a staff member in a negative or mixed reply, even if the guest names them. Don't confirm or debate what happened. Don't list every complaint back to them.
 - A 3-star rating with no text: one or two sentences — sorry we couldn't provide the five star experience we strive for, plus the email.
 
 Hard rules:
@@ -233,33 +235,54 @@ Target length: ${target}.
 ${opener ? `Opening to use unless it reads awkwardly: "${opener}"\n` : ''}${closer !== undefined && b === 'pos' ? `Closing: ${closer ? `"${closer}"` : 'none — end on the last sentence'}\n` : ''}${previous ? `Write a noticeably different reply from this earlier draft: "${previous}"\n` : ''}
 Phil rarely references specifics (about 1 reply in 15). Only mention a dish or staff member if the review is clearly centered on it, and then in a few plain words. Otherwise write a warm, varied thank-you and invitation back, like most of the examples. No em-dashes.`;
 
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      max_tokens: 600,
-      system: [{ type: 'text', text: VOICE_GUIDE, cache_control: { type: 'ephemeral' } }],
-      messages: [{ role: 'user', content: user }],
-      output_config: { format: { type: 'json_schema', schema: REPLY_SCHEMA } },
-    }),
-  });
-  if (!res.ok) throw new Error('anthropic ' + res.status + ': ' + (await res.text()).slice(0, 200));
-  const data = await res.json();
-  if (data.stop_reason === 'refusal') throw new Error('model_refused');
-  const raw = (data.content || []).filter(c => c.type === 'text').map(c => c.text).join('');
-  let parsed;
-  try { parsed = JSON.parse(raw); } catch { parsed = { reply: raw, confidence: 5, detail_used: '' }; }
+  const call = async (content) => {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        max_tokens: 600,
+        system: [{ type: 'text', text: VOICE_GUIDE, cache_control: { type: 'ephemeral' } }],
+        messages: [{ role: 'user', content }],
+        output_config: { format: { type: 'json_schema', schema: REPLY_SCHEMA } },
+      }),
+    });
+    if (!res.ok) throw new Error('anthropic ' + res.status + ': ' + (await res.text()).slice(0, 200));
+    const data = await res.json();
+    if (data.stop_reason === 'refusal') throw new Error('model_refused');
+    const raw = (data.content || []).filter(c => c.type === 'text').map(c => c.text).join('');
+    try { return JSON.parse(raw); } catch { return { reply: raw, confidence: 5, detail_used: '' }; }
+  };
 
+  const exNames = [...new Set(exemplars.map(e => firstNameOf(e.reviewer)).filter(n => n && n !== first))];
+  const problems = (reply) => {
+    const p = [];
+    const tell = reply.match(AI_TELLS);
+    if (tell) p.push(`it uses "${tell[0]}", which Phil never writes`);
+    if (/we'?re so glad you enjoyed/i.test(reply)) p.push('it leans on "We\'re so glad you enjoyed"');
+    if (b !== 'pos') {
+      const hits = (reply.match(new RegExp(STAFF_RE.source, 'gi')) || [])
+        .filter(h => h.toLowerCase() !== (first || '').toLowerCase() && !/^phil$/i.test(h));
+      if (hits.length) p.push(`it names a staff member (${hits[0]}) in a negative reply`);
+    }
+    for (const n of exNames) {
+      if (new RegExp(`\\b${escapeRe(n)}\\b`).test(reply) && !new RegExp(`\\b${escapeRe(n)}\\b`, 'i').test(review.comment)) p.push(`it mentions ${n}, a name from another review`);
+    }
+    if (b === 'pos' && reply.split(/\s+/).length > 45) p.push('it is far longer than Phil writes');
+    return p;
+  };
+
+  let parsed = await call(user);
   let reply = cleanReply(parsed.reply || '');
-  let confidence = Math.max(1, Math.min(10, parseInt(parsed.confidence, 10) || 5));
+  let issues = problems(reply);
+  if (issues.length) { // one automatic self-correction before Phil ever sees it
+    parsed = await call(`${user}\n\nYour previous draft was: "${reply}"\nRewrite it: ${issues.join('; ')}.`);
+    reply = cleanReply(parsed.reply || '');
+    issues = problems(reply);
+  }
 
-  // Guardrails: a name from an example leaking in, or AI-tell phrasing → lower confidence.
-  const exNames = new Set(exemplars.map(e => firstNameOf(e.reviewer)).filter(n => n && n !== first));
-  for (const n of exNames) if (new RegExp(`\\b${escapeRe(n)}\\b`).test(reply) && !new RegExp(`\\b${escapeRe(n)}\\b`, 'i').test(review.comment)) confidence = Math.min(confidence, 3);
-  if (AI_TELLS.test(reply)) confidence = Math.min(confidence, 5);
-  const words = reply.split(/\s+/).filter(Boolean).length;
-  if (band(review.stars) === 'pos' && words > 45) confidence = Math.min(confidence, 6);
+  let confidence = Math.max(1, Math.min(10, parseInt(parsed.confidence, 10) || 5));
+  if (issues.length) confidence = Math.min(confidence, 4);
   if ((review.stars || 5) <= 2) confidence = Math.min(confidence, 7);
 
   return { reply, confidence, detail: (parsed.detail_used || '').trim() };
