@@ -329,11 +329,20 @@ async function load() {
       moved.forEach(r => { r.ownerReply = r.ownerReply || '(reply posted — pending on Google)'; data.answered.unshift(r); });
       recalcMeta();
     }
-    data.unanswered.forEach(r => { if (!drafts[r.reviewName]) drafts[r.reviewName] = r.suggested || suggestDraft(r); });
+    data.unanswered.forEach(r => {
+      if (r.aiDraft && r.aiDraft.text) {
+        r.draftMeta = { source: 'ai', confidence: r.aiDraft.confidence, detail: r.aiDraft.detail };
+        if (!edited.has(r.reviewName)) drafts[r.reviewName] = r.aiDraft.text;
+      } else {
+        r.draftMeta = { source: 'quick' };
+        if (!drafts[r.reviewName]) drafts[r.reviewName] = r.suggested || suggestDraft(r);
+      }
+    });
     // Also merge any manual reviews not yet on Google
     loadManualReviews();
     render();
     loadLocations();
+    autoDraft();
   } catch (e) {
     // Network error — still show any saved manual reviews
     loadManualReviews();
@@ -345,17 +354,58 @@ async function load() {
   }
 }
 
-// ── AI rewrite ────────────────────────────────────────────────────────────────
+// ── Drafts in Phil's voice ────────────────────────────────────────────────────
+// The server drafts each review by example from Phil's own past replies and caches
+// the result, so this only calls the AI for reviews that don't have a draft yet.
 
-function bandJS(s){ if(s==null) return 'pos'; if(s>=4) return 'pos'; if(s===3) return 'neu'; return 'neg'; }
+const edited = new Set();      // reviews whose draft Phil has started editing — never overwrite
+let draftRun = 0;              // bumps on each load so an older queue stops
+let aiAvailable = true;
 
-function pickExamples(r){
-  const all = (data.answered || []).filter(x => x.ownerReply && (x.comment || '').trim());
-  const b = bandJS(r.stars);
-  const same = all.filter(x => bandJS(x.stars) === b);
-  const other = all.filter(x => bandJS(x.stars) !== b);
-  const picked = [...same.slice(0, 6), ...other.slice(0, 6 - Math.min(same.length, 6))].slice(0, 8);
-  return picked.map(x => ({ stars: x.stars, comment: x.comment, reply: x.ownerReply }));
+function onDraftInput(name, value) { drafts[name] = value; edited.add(name); }
+
+async function requestDraft(r, regenerate) {
+  const res = await fetch('/api/reviews', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'suggest', reviewId: r.reviewId, reviewer: r.reviewer, stars: r.stars,
+      comment: r.comment, regenerate: !!regenerate, previous: regenerate ? (drafts[r.reviewName] || '') : '' }),
+  });
+  if (res.status === 503) { aiAvailable = false; return null; }
+  const out = await res.json().catch(() => ({}));
+  return out.ok && out.text ? out : null;
+}
+
+function applyDraft(r, out, force) {
+  r.draftMeta = { source: 'ai', confidence: out.confidence, detail: out.detail };
+  if (force || !edited.has(r.reviewName)) {
+    drafts[r.reviewName] = out.text;
+    const ta = document.getElementById('draft-' + cssId(r.reviewName));
+    if (ta) ta.value = out.text;
+    if (force) edited.delete(r.reviewName);
+  }
+  updateBadge(r);
+}
+
+async function autoDraft() {
+  if (!aiAvailable) return;
+  const run = ++draftRun;
+  const queue = (data.unanswered || []).filter(r => !r.isManual && r.reviewId && (!r.draftMeta || r.draftMeta.source !== 'ai'));
+  if (!queue.length) return;
+  let done = 0;
+  const status = document.getElementById('last-checked');
+  const tick = () => { if (status && run === draftRun) status.textContent = `Drafting in your voice… ${done}/${queue.length}`; };
+  tick();
+  const worker = async () => {
+    while (queue.length && run === draftRun && aiAvailable) {
+      const r = queue.shift();
+      r.draftMeta = { source: 'drafting' }; updateBadge(r);
+      try { const out = await requestDraft(r, false); if (out) applyDraft(r, out, false); else { r.draftMeta = { source: 'quick' }; updateBadge(r); } }
+      catch { r.draftMeta = { source: 'quick' }; updateBadge(r); }
+      done++; tick();
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  if (run === draftRun) updateLastChecked();
 }
 
 async function aiRewrite(reviewName){
@@ -364,27 +414,14 @@ async function aiRewrite(reviewName){
   const btn = document.getElementById('ai-' + cssId(reviewName));
   if (btn) { btn.disabled = true; btn.textContent = 'Writing…'; }
   try {
-    const res = await fetch('/api/reviews', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'suggest', reviewer: r.reviewer, stars: r.stars, comment: r.comment, examples: pickExamples(r) }),
-    });
-    if (res.status === 503) {
-      toast('AI not enabled yet — add an Anthropic API key (bs:anthropic:key) in Cloudflare KV.', 'warning');
-      return;
-    }
-    const out = await res.json();
-    if (out.ok && out.text) {
-      drafts[reviewName] = out.text;
-      const ta = document.getElementById('draft-' + cssId(reviewName));
-      if (ta) ta.value = out.text;
-      toast('AI rewrote the reply in your voice — review before posting.', 'success');
-    } else {
-      toast('AI rewrite failed' + (out.detail ? ': ' + String(out.detail).slice(0, 80) : '') + '.', 'warning');
-    }
+    const out = await requestDraft(r, true);
+    if (!out) { toast(aiAvailable ? 'Rewrite failed — try again.' : 'AI drafting is off — add the Anthropic key (bs:anthropic:key) in Cloudflare KV.', 'warning'); return; }
+    applyDraft(r, out, true);
+    toast('New draft in your voice — review before posting.', 'success');
   } catch (e) {
-    toast('AI rewrite error: ' + e.message, 'warning');
+    toast('Rewrite error: ' + e.message, 'warning');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '✨ Rewrite with AI'; }
+    if (btn) { btn.disabled = false; btn.textContent = '✨ Try another'; }
   }
 }
 
@@ -561,12 +598,22 @@ function renderError(detail) {
 
 // ── Card templates ───────────────────────────────────────────────────────────
 
-function matchBadge(r) {
-  if (r.matchScore == null) return '';
-  const score = r.matchScore;
-  const cls = score >= 8 ? 'match-high' : score >= 5 ? 'match-mid' : 'match-low';
-  const tip = 'How closely this suggestion matches your past replies to similar reviews';
-  return ` <span class="match ${cls}" title="${tip}">Match ${score}/10</span>`;
+function badgeHtml(r) {
+  const m = r.draftMeta || {};
+  if (m.source === 'drafting') return '<span class="match match-mid">Drafting…</span>';
+  if (m.source === 'ai') {
+    const c = m.confidence || 0;
+    const cls = c >= 8 ? 'match-high' : c >= 5 ? 'match-mid' : 'match-low';
+    const tip = 'Drafted from your own past replies to similar reviews. Score = how well it fits this review and sounds like you.'
+      + (m.detail ? ` Responds to: ${m.detail}` : '');
+    return `<span class="match ${cls}" title="${esc(tip)}">In your voice · ${c}/10</span>`;
+  }
+  if (m.source === 'quick') return '<span class="match match-low" title="Built from your most-used openers and closers. Use Try another for a full draft.">Quick draft</span>';
+  return '';
+}
+function updateBadge(r) {
+  const el = document.getElementById('badge-' + cssId(r.reviewName));
+  if (el) el.innerHTML = badgeHtml(r);
 }
 
 function cardUnanswered(r) {
@@ -584,14 +631,14 @@ function cardUnanswered(r) {
   </div>
   ${r.comment ? `<div class="review-body">${esc(r.comment)}</div>` : '<div class="review-body" style="color:#999">(rating only, no text)</div>'}
   <div class="draft-section">
-    <span class="draft-label">Suggested reply — edit before posting (no sign-off)${matchBadge(r)}</span>
+    <span class="draft-label">Suggested reply — edit before posting (no sign-off) <span id="badge-${cssId(r.reviewName)}">${badgeHtml(r)}</span></span>
     ${r.care ? '<div class="care-flag">⚠ Negative sentiment — please review with extra care before posting.</div>' : ''}
     <textarea class="draft-edit" id="draft-${cssId(r.reviewName)}"
-      oninput="drafts['${jsStr(r.reviewName)}']=this.value">${esc(drafts[r.reviewName] || '')}</textarea>
+      oninput="onDraftInput('${jsStr(r.reviewName)}', this.value)">${esc(drafts[r.reviewName] || '')}</textarea>
   </div>
   <div class="action-bar">
     <button class="btn btn-post" onclick="post('${jsStr(r.reviewName)}')">${postLabel}</button>
-    <button class="btn btn-ai" id="ai-${cssId(r.reviewName)}" onclick="aiRewrite('${jsStr(r.reviewName)}')">✨ Rewrite with AI</button>
+    ${r.isManual ? '' : `<button class="btn btn-ai" id="ai-${cssId(r.reviewName)}" onclick="aiRewrite('${jsStr(r.reviewName)}')">✨ Try another</button>`}
     <button class="btn btn-skip" onclick="skip('${jsStr(r.reviewName)}')">Skip</button>
     ${r.isManual ? `<button class="btn btn-skip" onclick="deleteManual('${jsStr(r.reviewName)}')" style="color:var(--red);border-color:var(--red)">Delete</button>` : ''}
   </div>

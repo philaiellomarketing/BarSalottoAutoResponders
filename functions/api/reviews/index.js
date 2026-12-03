@@ -3,29 +3,35 @@
  * POST /api/reviews
  *
  * Actions:
- *   list   → { answered: [...], unanswered: [...], meta: {...} }
- *   reply  → posts a reply to a review  { reviewName, comment }
+ *   list     → { answered, unanswered, meta }   (unanswered carry a quick draft + any cached AI draft)
+ *   reply    → posts a reply to a review  { reviewName, comment }
+ *   suggest  → AI draft in Phil's voice   { reviewId, reviewer, stars, comment, regenerate?, previous? }
+ *   locations / set_location → pick which business location to read
  *
- * Uses the Google Business Profile APIs:
- *   - Account Management API  (discover account)
- *   - Business Information API (discover location)
- *   - My Business v4          (reviews list + reply — reviews still live on v4)
+ * Draft engine (v2) — learns from Phil's own replies:
+ *   1. `list` stores Phil's genuine past review→reply pairs in KV (bs:gbp:corpus),
+ *      excluding replies written by the old template engine.
+ *   2. `suggest` retrieves the ~8 most similar real pairs (same star band, similar
+ *      length, same themes: staff shout-out, occasion, regulars, takeout…) and has
+ *      Claude write the draft by example, with a length target taken from Phil's own
+ *      numbers and a rotating opener/closer drawn from his real inventory.
+ *   3. Drafts are cached per review in KV (bs:draft:v2:<reviewId>).
+ *   Without an Anthropic key, `list` still returns a quick draft built from Phil's
+ *   real opener/closer inventory.
  *
  * Required KV (BS_KV):
- *   bs:gbp:credentials = {"client_id":"...","client_secret":"...","refresh_token":"..."}
- *   bs:gbp:location    = (auto-cached) "accounts/{id}/locations/{id}"
- *
- * OAuth scope needed when generating the refresh token:
- *   https://www.googleapis.com/auth/business.manage
- *
- * NOTE: Access to these APIs must first be approved by Google. See
- *       docs/GOOGLE_BUSINESS_PROFILE_SETUP.md.
+ *   bs:gbp:credentials = {"client_id","client_secret","refresh_token"}
+ *   bs:anthropic:key   = Anthropic API key (optional bs:anthropic:model)
  */
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const ACCT_API  = 'https://mybusinessaccountmanagement.googleapis.com/v1';
 const INFO_API  = 'https://mybusinessbusinessinformation.googleapis.com/v1';
-const MB_V4      = 'https://mybusiness.googleapis.com/v4';
+const MB_V4     = 'https://mybusiness.googleapis.com/v4';
+
+const ENGINE_VERSION = 'v2';
+const CORPUS_KEY = 'bs:gbp:corpus';
+const draftKey = id => `bs:draft:${ENGINE_VERSION}:${id}`;
 
 export async function onRequestPost(context) {
   const { request, env } = context;
@@ -35,29 +41,16 @@ export async function onRequestPost(context) {
   try { body = await request.json(); }
   catch { return json({ error: 'invalid_json' }, 400, cors); }
 
-  // AI rewrite — independent of Google Business Profile; needs only the Anthropic key.
-  if (body.action === 'suggest') {
-    const apiKey = env.ANTHROPIC_API_KEY || (env.BS_KV && await env.BS_KV.get('bs:anthropic:key'));
-    if (!apiKey) return json({ error: 'ai_not_configured' }, 503, cors);
-    try {
-      const model = (env.BS_KV && await env.BS_KV.get('bs:anthropic:model')) || 'claude-opus-4-8';
-      const text = await aiGenerateReply(body, apiKey, model);
-      return json({ ok: true, text }, 200, cors);
-    } catch (e) {
-      return json({ error: 'ai_failed', detail: e.message }, 502, cors);
-    }
-  }
+  // AI draft — independent of Google Business Profile; needs only the Anthropic key.
+  if (body.action === 'suggest') return handleSuggest(body, env, cors);
 
   const creds = await getCredentials(env);
-  if (!creds) {
-    return json({ error: 'gbp_not_configured', fallback: true }, 503, cors);
-  }
+  if (!creds) return json({ error: 'gbp_not_configured', fallback: true }, 503, cors);
 
   let token;
   try { token = await refreshAccessToken(creds); }
   catch (e) { return json({ error: 'token_refresh_failed', detail: e.message }, 502, cors); }
 
-  // These actions don't need a resolved location
   if (body.action === 'locations') {
     try { return json({ locations: await listAllLocations(token) }, 200, cors); }
     catch (e) { return json({ error: 'locations_failed', detail: e.message }, 502, cors); }
@@ -68,20 +61,397 @@ export async function onRequestPost(context) {
     return json({ ok: true, locationPath: body.locationPath }, 200, cors);
   }
 
-  // Resolve (and cache) the account/location resource path
   let locationPath;
   try { locationPath = await resolveLocation(env, token); }
   catch (e) { return json({ error: 'location_lookup_failed', detail: e.message }, 502, cors); }
 
   switch (body.action) {
-    case 'list':  return listReviews(token, locationPath, cors);
-    case 'reply': return replyToReview(token, body.reviewName, body.comment, cors);
+    case 'list':  return listReviews(token, locationPath, cors, env);
+    case 'reply': return replyToReview(token, body.reviewName, body.comment, cors, env);
     default:      return json({ error: 'unknown_action' }, 400, cors);
   }
 }
 
-// List every account → location the connected user manages, with titles, so the
-// dashboard can show which business is selected and let the owner switch.
+export async function onRequestOptions(context) {
+  return new Response(null, { status: 204, headers: corsHeaders(context.request) });
+}
+
+// ── List ─────────────────────────────────────────────────────────────────────
+
+async function listReviews(token, locationPath, cors, env) {
+  const all = [];
+  let pageToken = '';
+  do {
+    const url = `${MB_V4}/${locationPath}/reviews?pageSize=50` + (pageToken ? `&pageToken=${pageToken}` : '');
+    const res = await gfetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) {
+      const detail = await res.text();
+      return json({ error: 'reviews_fetch_failed', status: res.status, detail }, res.status, cors);
+    }
+    const data = await res.json();
+    (data.reviews || []).forEach(r => all.push(normalizeReview(r, locationPath)));
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
+
+  const answered   = all.filter(r => r.ownerReply);
+  const unanswered = all.filter(r => !r.ownerReply);
+
+  // Phil's genuine replies are the style corpus for the draft engine.
+  const corpus = answered.filter(isGenuine).map(r => ({
+    id: r.reviewId, stars: r.stars, reviewer: r.reviewer,
+    comment: r.comment || '', reply: r.ownerReply, t: r.createTime || '',
+  }));
+  if (env.BS_KV) {
+    try { await env.BS_KV.put(CORPUS_KEY, JSON.stringify(corpus)); } catch {}
+  }
+
+  // Quick draft (no AI) + any cached AI draft, so the page can show drafts instantly.
+  await Promise.all(unanswered.map(async r => {
+    r.suggested = quickDraft(r);
+    r.care = (r.stars || 5) <= 3;
+    if (env.BS_KV) {
+      try {
+        const c = await env.BS_KV.get(draftKey(r.reviewId));
+        if (c) r.aiDraft = JSON.parse(c);
+      } catch {}
+    }
+  }));
+
+  return json({
+    answered, unanswered,
+    meta: { total: all.length, answered: answered.length, unanswered: unanswered.length,
+            locationPath, corpusSize: corpus.length, engine: ENGINE_VERSION },
+  }, 200, cors);
+}
+
+// ── Suggest (AI draft in Phil's voice) ───────────────────────────────────────
+
+async function handleSuggest(body, env, cors) {
+  const apiKey = env.ANTHROPIC_API_KEY || (env.BS_KV && await env.BS_KV.get('bs:anthropic:key'));
+  if (!apiKey) return json({ error: 'ai_not_configured' }, 503, cors);
+
+  const review = {
+    reviewId: body.reviewId || '', reviewer: body.reviewer || '',
+    stars: body.stars == null ? null : Number(body.stars), comment: body.comment || '',
+  };
+  const isEval = !!body.excludeReviewId;
+
+  if (review.reviewId && !body.regenerate && !isEval && env.BS_KV) {
+    try {
+      const c = await env.BS_KV.get(draftKey(review.reviewId));
+      if (c) return json({ ok: true, cached: true, ...JSON.parse(c) }, 200, cors);
+    } catch {}
+  }
+
+  let corpus = [];
+  if (env.BS_KV) { try { corpus = JSON.parse(await env.BS_KV.get(CORPUS_KEY) || '[]'); } catch {} }
+  if (Array.isArray(body.examples) && !corpus.length) corpus = body.examples; // legacy fallback
+  if (isEval) corpus = corpus.filter(c => c.id !== body.excludeReviewId);
+
+  try {
+    const model = (env.BS_KV && await env.BS_KV.get('bs:anthropic:model')) || 'claude-opus-4-8';
+    const seed = hash(review.reviewId + (body.regenerate ? ':' + Date.now() : ''));
+    const exemplars = pickExemplars(review, corpus, seed);
+    const out = await draftWithClaude(review, exemplars, apiKey, model, seed, body.previous || '');
+    const record = { text: out.reply, confidence: out.confidence, detail: out.detail,
+                     examples: exemplars.length, engine: ENGINE_VERSION };
+    if (review.reviewId && !isEval && env.BS_KV) {
+      try { await env.BS_KV.put(draftKey(review.reviewId), JSON.stringify(record), { expirationTtl: 86400 * 60 }); } catch {}
+    }
+    return json({ ok: true, ...record, exemplars: isEval ? exemplars : undefined }, 200, cors);
+  } catch (e) {
+    return json({ error: 'ai_failed', detail: e.message, fallback: quickDraft(review) }, 502, cors);
+  }
+}
+
+// ── Voice guide (distilled from 479 of Phil's real replies) ──────────────────
+
+const VOICE_GUIDE =
+`You are Phil, manager of Bar Salotto — a family-owned Italian restaurant and pizza bar in Arlington Heights, IL — replying to a Google review.
+
+You will be shown real replies Phil has written to similar reviews. Those examples ARE the voice. Match their length, warmth, word choice and rhythm. Your draft should be indistinguishable from one of them.
+
+What Phil's own replies show (381 authentic replies, 2023 to today):
+- They are SHORT. Median 15–16 words for a positive review. Rating-only reviews get 2–8 words ("Thank you, Mark!", "Grazie, Bianca! ⭐️⭐️⭐️⭐️⭐️", or just "⭐️⭐️⭐️⭐️⭐️"). Even long, glowing reviews usually get one or two sentences.
+- First name in the opening almost every time. The most common opener by far is simply "Thank you, {Name}!" Others: "Thank you so much, {Name}!", "Grazie, {Name}!", "Thank you for the ⭐️⭐️⭐️⭐️⭐️ review, {Name}!", "Thank you for the wonderful review, {Name}!", "Thanks for stopping in, {Name}!", "We appreciate you taking the time to share your review with us, {Name}."
+- Specifics are RARE. When a guest names dishes, Phil mentions food only about 1 time in 16. When a guest names a server, Phil names them about 1 time in 20, and only when the review is mostly about that person ("Emily is the backbone of our entire operation", "Olimpio and the rest of our team can't wait to welcome you back"). Most replies are a warm, varied thank-you plus an invitation back. He NEVER lists dishes and never recites the order back.
+- Ideas he returns to (at most one per reply, often none): pride in the food, service and atmosphere ("We pride ourselves on our high level of customer service and quality"); family-owned business; high-quality, imported ingredients; thanks for stopping in or for taking the time to write; "We know there are many excellent dining choices around town, and we hope you choose to dine with us again."
+- Closers rotate: "Grazie!", "We hope to host you again soon!", "We look forward to hosting you again soon.", "We hope to see you again soon!", "Come back soon! 🖤💛", "We can't wait to have you back. 🖤💛", or an emoji tag ⭐️⭐️⭐️⭐️⭐️ or 🖤💛 (the brand colors). Sometimes no closer.
+- Tone: gracious, warm, confident, plain. A friendly owner, not a copywriter. Never gushing, never corporate.
+
+Phil does NOT write like this (it reads as AI — never do it):
+- No em-dashes (—). Use a period or comma instead.
+- Never use: "genuinely", "truly", "made our day", "means the world", "exactly why we love what we do", "warmed our hearts", "highlight", "thrilled", "delighted", "that's what we're all about", "culinary", "elevate", "nothing short of", "it was our pleasure".
+- No rhetorical questions, semicolons, hashtags, or lists of menu items. No more than two exclamation points.
+
+Mixed and negative reviews (1–3 stars):
+- Sincere, brief, never defensive and never arguing facts in public. Name the actual issue in plain words, mention that as a family-owned business we strive for a five-star experience, and invite them to reach out at ciao@barsalotto.com so we can make it right.
+- A detailed 1–2 star complaint may use Phil's short letter format: "Hi {Name}," then 2–3 short paragraphs.
+- A 3-star rating with no text: one or two sentences — sorry we couldn't provide the five star experience we strive for, plus the email.
+
+Hard rules:
+- Never sign off with a name, a title, or "The Bar Salotto Team". (Emoji closers are fine.)
+- Never offer discounts, comps or freebies publicly. Never promise specific actions about a named staff member.
+- Never invent details that are not in the review. Never carry details over from the example replies.
+- Use the guest's first name exactly as given (capitalize it properly). If the guest is anonymous, open without a name.
+- If you mention a staff member, use the correct spelling: Cengiz (guests also write Gengiz/Gengis), Olimpio (Olympio), Abriella (Abviella), Shaan. Owners: Tommy and Emily. Events: Debbie. Manager: Phil.
+- If you mention a dish, use the menu spelling: Wagyu-Veal Meatballs, Imported Burrata, Garlic Puffs, Butcher Board, Little Gem Caesar, La Salotto Chopped, Spicy Vodka, Classic Bolognese, Broccolini Pesto, Truffle Tortellacci, Grandma's Pie, Margherita, Florentine, The Salotto, Fig & Pig, Pepperoni (pan pizzas too), Tiramisu, Kiki Skillet, Espresso Martini, Bar Salotto Old Fashioned, Hugo Spritz, Negroni.`;
+
+const REPLY_SCHEMA = {
+  type: 'object',
+  properties: {
+    reply: { type: 'string', description: "The reply exactly as Phil would post it." },
+    confidence: { type: 'integer', description: "1-10: how well this fits THIS review and sounds like Phil's examples." },
+    detail_used: { type: 'string', description: "The one specific detail from the review the reply responds to, or empty string if none." },
+  },
+  required: ['reply', 'confidence', 'detail_used'],
+  additionalProperties: false,
+};
+
+async function draftWithClaude(review, exemplars, apiKey, model, seed, previous) {
+  const first = firstNameOf(review.reviewer);
+  const b = band(review.stars);
+  const target = lengthTarget(review);
+  const opener = b === 'pos' ? fillName(pickWeighted(OPENERS, seed), first) : '';
+  const closer = b === 'pos' ? pickWeighted(CLOSERS, seed >>> 3) : '';
+
+  const ex = exemplars.map(e =>
+    `<example>\nGuest (${e.stars ?? '?'}★): ${e.comment ? `"${clip(e.comment, 500)}"` : '(rating only, no text)'}\nPhil: "${e.reply}"\n</example>`
+  ).join('\n');
+
+  const user =
+`Real replies Phil wrote to reviews similar to this one:
+
+${ex || '(no examples available)'}
+
+Write Phil's reply to this review:
+<review stars="${review.stars ?? '?'}" guest_first_name="${first || '(anonymous)'}">
+${review.comment ? clip(review.comment, 2500) : '(rating only, no text)'}
+</review>
+
+Target length: ${target}.
+${opener ? `Opening to use unless it reads awkwardly: "${opener}"\n` : ''}${closer !== undefined && b === 'pos' ? `Closing: ${closer ? `"${closer}"` : 'none — end on the last sentence'}\n` : ''}${previous ? `Write a noticeably different reply from this earlier draft: "${previous}"\n` : ''}
+Phil rarely references specifics (about 1 reply in 15). Only mention a dish or staff member if the review is clearly centered on it, and then in a few plain words. Otherwise write a warm, varied thank-you and invitation back, like most of the examples. No em-dashes.`;
+
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      max_tokens: 600,
+      system: [{ type: 'text', text: VOICE_GUIDE, cache_control: { type: 'ephemeral' } }],
+      messages: [{ role: 'user', content: user }],
+      output_config: { format: { type: 'json_schema', schema: REPLY_SCHEMA } },
+    }),
+  });
+  if (!res.ok) throw new Error('anthropic ' + res.status + ': ' + (await res.text()).slice(0, 200));
+  const data = await res.json();
+  if (data.stop_reason === 'refusal') throw new Error('model_refused');
+  const raw = (data.content || []).filter(c => c.type === 'text').map(c => c.text).join('');
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { parsed = { reply: raw, confidence: 5, detail_used: '' }; }
+
+  let reply = cleanReply(parsed.reply || '');
+  let confidence = Math.max(1, Math.min(10, parseInt(parsed.confidence, 10) || 5));
+
+  // Guardrails: a name from an example leaking in, or AI-tell phrasing → lower confidence.
+  const exNames = new Set(exemplars.map(e => firstNameOf(e.reviewer)).filter(n => n && n !== first));
+  for (const n of exNames) if (new RegExp(`\\b${escapeRe(n)}\\b`).test(reply) && !new RegExp(`\\b${escapeRe(n)}\\b`, 'i').test(review.comment)) confidence = Math.min(confidence, 3);
+  if (AI_TELLS.test(reply)) confidence = Math.min(confidence, 5);
+  const words = reply.split(/\s+/).filter(Boolean).length;
+  if (band(review.stars) === 'pos' && words > 45) confidence = Math.min(confidence, 6);
+  if ((review.stars || 5) <= 2) confidence = Math.min(confidence, 7);
+
+  return { reply, confidence, detail: (parsed.detail_used || '').trim() };
+}
+
+// ── Exemplar retrieval ───────────────────────────────────────────────────────
+
+const STAFF_RE = /\b(cengiz|gengiz|gengis|olimpio|olympio|abriella|abviella|shaan|kendall|abbie|brett|matt|debbie|emily|tommy|phil)\b/i;
+const FOOD_RE  = /\b(pizza|pie|pasta|vodka|bolognese|meatballs?|salad|caesar|burrata|tiramisu|skillet|margherita|pepperoni|fig|garlic puffs?|calamari|sandwich|dessert|gnocchi|tortellacci|pesto|scampi|board)\b/;
+
+function features(text, stars) {
+  const t = (text || '').toLowerCase();
+  const f = new Set();
+  const w = t.split(/\s+/).filter(Boolean).length;
+  f.add('len:' + (w === 0 ? 'none' : w < 15 ? 'short' : w < 60 ? 'med' : 'long'));
+  if (STAFF_RE.test(t) || /\b(server|waiter|waitress|bartender|hostess|host)\b/.test(t)) f.add('staff');
+  if (FOOD_RE.test(t)) f.add('food');
+  if (/\b(cocktails?|drinks?|old fashioned|martini|negroni|spritz|wine|beer|bar)\b/.test(t)) f.add('drinks');
+  if (/(birthday|anniversary|shower|wedding|rehearsal|graduation|celebrat|party|event|mother'?s day)/.test(t)) f.add('occasion');
+  if (/\b(always|every time|go-to|go to spot|regulars?|weekly|our spot|keep coming|favorite|again and again)\b/.test(t)) f.add('regular');
+  if (/\b(first time|first visit|finally tried|new spot)\b/.test(t)) f.add('first');
+  if (/\b(visiting|in town|out of town|road trip|from [a-z]+ and)\b/.test(t)) f.add('visiting');
+  if (/\b(take ?out|pick ?up|carry ?out|delivery|catering|ordered online|to go)\b/.test(t)) f.add('takeout');
+  if (/\b(atmosphere|vibe|ambiance|ambience|decor|music|space|cozy)\b/.test(t)) f.add('vibe');
+  if (/\b(kids|family|children|daughter|son|parents|mom|dad)\b/.test(t)) f.add('family');
+  if (/\b(price|prices|overpriced|expensive|pricey|value)\b|\$/.test(t)) f.add('price');
+  if (/\b(wait|waited|slow|rude|cold|forgot|never checked|loud|noise|noisy|disappoint)/.test(t)) f.add('complaint');
+  f.add('band:' + band(stars));
+  return f;
+}
+
+function pickExemplars(review, corpus, seed) {
+  if (!corpus.length) return [];
+  const tf = features(review.comment, review.stars);
+  const tTok = new Set(tokenize(review.comment));
+  const tb = band(review.stars);
+  const noText = !(review.comment || '').trim();
+  const byTime = [...corpus].sort((a, b) => (a.t || '').localeCompare(b.t || ''));
+  const rank = new Map(byTime.map((c, i) => [c.id, i / Math.max(1, byTime.length - 1)]));
+
+  const scored = corpus.map(c => {
+    const cf = features(c.comment, c.stars);
+    let s = 0;
+    const cb = band(c.stars);
+    if (cb === tb) s += 4; else if (tb !== 'pos' && cb !== 'pos') s += 1.5;
+    if (noText !== !(c.comment || '').trim()) s -= 3;
+    for (const k of tf) if (!k.startsWith('band:')) { if (cf.has(k)) s += k.startsWith('len:') ? 1.5 : 1; }
+    const cTok = tokenize(c.comment);
+    if (tTok.size && cTok.length) {
+      let inter = 0; for (const w of cTok) if (tTok.has(w)) inter++;
+      s += 4 * inter / (tTok.size + cTok.length - inter);
+    }
+    s += 0.5 * (rank.get(c.id) || 0); // slight preference for recent replies
+    if (AI_TELLS.test(c.reply)) s -= 3;  // the em-dash / "genuinely" era is not Phil's own voice
+    if (band(c.stars) === 'pos' && c.reply.split(/\s+/).length > 45) s -= 1.5;
+    return { c, s };
+  }).sort((a, b) => b.s - a.s);
+
+  const picked = [];
+  const seenStarts = new Set();
+  for (const { c } of scored) {
+    const start = c.reply.split(/\s+/).slice(0, 4).join(' ').toLowerCase();
+    if (seenStarts.has(start) && picked.length >= 3) continue; // keep openers varied
+    picked.push(c); seenStarts.add(start);
+    if (picked.length >= 6) break;
+  }
+  // Two seeded picks from Phil's recent same-band replies, for variety.
+  const pool = byTime.filter(c => band(c.stars) === tb && !picked.includes(c) && !AI_TELLS.test(c.reply)
+    && (noText === !(c.comment || '').trim()));
+  for (let i = 0; i < 2 && pool.length; i++) picked.push(pool.splice((seed >>> (i * 5)) % pool.length, 1)[0]);
+  return picked.map(c => ({ id: c.id, stars: c.stars, reviewer: c.reviewer, comment: c.comment, reply: c.reply }));
+}
+
+function lengthTarget(review) {
+  const b = band(review.stars);
+  const w = (review.comment || '').split(/\s+/).filter(Boolean).length;
+  if (b === 'neg') return w > 60 ? '40–90 words (letter format "Hi {Name}," is fine)' : '25–55 words';
+  if (b === 'neu') return w === 0 ? '15–30 words' : '20–45 words';
+  if (w === 0) return '2–10 words';
+  if (w < 15) return '6–20 words';
+  if (w < 60) return '10–28 words';
+  return '15–40 words';
+}
+
+// Phrasing Phil never used before 2025 and that reads as AI.
+const AI_TELLS = /—|\bgenuinely\b|\btruly\b|made our day|means the world|exactly why we (?:love|do)|warmed (?:all of )?our hearts|\bhighlight\b|\bthrilled\b|\bdelighted\b|\bculinary\b|\belevate/i;
+
+// Phil's real opener / closer inventory for positive reviews, weighted by how often he uses each.
+const OPENERS = [
+  ['Thank you, {N}!', 30], ['Thank you so much, {N}!', 8], ['Grazie, {N}!', 8],
+  ['Thank you for the ⭐️⭐️⭐️⭐️⭐️ review, {N}!', 8], ['Thank you for the wonderful review, {N}!', 5],
+  ['Thank you for the incredible review, {N}!', 4], ['Thank you for the kind words, {N}!', 3],
+  ['Thanks for stopping in, {N}!', 3], ['Thank you for the review, {N}!', 3],
+  ['We appreciate you taking the time to share your review with us, {N}.', 3],
+];
+const CLOSERS = [
+  ['Grazie!', 24], ['', 24], ['⭐️⭐️⭐️⭐️⭐️', 6], ['🖤💛', 7],
+  ['We hope to host you again soon!', 5], ['We look forward to hosting you again soon.', 5],
+  ['We hope to see you again soon!', 5], ['Come back soon! 🖤💛', 3],
+  ["We can't wait to have you back. 🖤💛", 3], ['We hope you choose to dine with us again soon!', 3],
+];
+const MIDDLES = [
+  'We pride ourselves on our high level of customer service and quality.',
+  'We take pride in the food, service, and atmosphere we provide.',
+  'We know there are many excellent dining choices around town, and we hope you choose to dine with us again.',
+  'Our commitment to high-quality ingredients is what drives us.',
+];
+
+// ── Quick draft (no AI) from Phil's real inventory ───────────────────────────
+
+function quickDraft(review) {
+  const first = firstNameOf(review.reviewer);
+  const b = band(review.stars);
+  const seed = hash(review.reviewId || review.comment || review.reviewer || 'x');
+  const text = (review.comment || '').trim();
+  const words = text.split(/\s+/).filter(Boolean).length;
+  const N = s => fillName(s, first);
+
+  if (b === 'neg') {
+    return `Hi ${first || 'there'},\n\nWe're very sorry to hear about your experience. As a family-owned business we take every guest's visit seriously, and this isn't the five star experience we strive for. Please email us at ciao@barsalotto.com — we'd love to understand what happened and make it right.`;
+  }
+  if (b === 'neu') {
+    return text
+      ? N(`Thank you for the honest feedback, {N}. We're sorry your visit wasn't the five star experience we strive for — please reach out to us at ciao@barsalotto.com so we can make it right. Grazie!`)
+      : N(`We're sorry we couldn't provide you with the five star experience we strive for, {N}. If you ever have any feedback, please don't hesitate to reach out to us directly at ciao@barsalotto.com.`);
+  }
+  const opener = N(pickWeighted(OPENERS, seed));
+  if (!words) return seed % 3 === 0 ? `${opener} ⭐️⭐️⭐️⭐️⭐️` : opener;
+  const closer = pickWeighted(CLOSERS, seed >>> 3);
+  const staff = (text.match(STAFF_RE) || [])[0];
+  let middle = '';
+  if (staff && words < 25 && seed % 4 === 0) middle = `${fixStaff(staff)} and the rest of our team can't wait to welcome you back.`;
+  else if (words >= 40 && seed % 3 === 0) middle = MIDDLES[(seed >>> 6) % MIDDLES.length];
+  return [opener, middle, closer].filter(Boolean).join(' ');
+}
+
+function fixStaff(n) {
+  const k = n.toLowerCase();
+  if (/^(gengiz|gengis|cengiz)$/.test(k)) return 'Cengiz';
+  if (k === 'olympio' || k === 'olimpio') return 'Olimpio';
+  if (k === 'abviella' || k === 'abriella') return 'Abriella';
+  return n.charAt(0).toUpperCase() + n.slice(1).toLowerCase();
+}
+
+// ── Helpers: text ────────────────────────────────────────────────────────────
+
+// Replies written by the old (v1) template engine — never learn from these.
+const ENGINE_WRITTEN = /\b(were|was) a highlight\b|pass your kind words along|so glad you enjoyed your visit to Bar Salotto|so glad we could be part of your|isn't the standard we hold ourselves to|We've noted your feedback and would love the chance|pending on Google/i;
+function isGenuine(r) { return !!r.ownerReply && !ENGINE_WRITTEN.test(r.ownerReply); }
+
+const STOP = new Set(('the a an and or but for to of in on at is was were are be been have has had ' +
+  'we our you your i it this that they them so very really just with my me as also got out their there ' +
+  'here what when from than then too not no yes will would can could about into over great good place food').split(/\s+/));
+function tokenize(s) {
+  return [...new Set(String(s || '').toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/)
+    .filter(w => w.length > 2 && !STOP.has(w)))];
+}
+function firstNameOf(n) {
+  if (!n || /^a google user$/i.test(n)) return '';
+  const f = n.trim().split(/\s+/)[0];
+  if (!/[a-z]/i.test(f) || f.length < 2) return '';
+  return f.charAt(0).toUpperCase() + f.slice(1).toLowerCase();
+}
+function band(stars) {
+  if (stars == null) return 'pos';
+  if (stars >= 4) return 'pos';
+  if (stars === 3) return 'neu';
+  return 'neg';
+}
+function cleanReply(t) {
+  return String(t || '').trim()
+    .replace(/^["“]|["”]$/g, '')
+    .replace(/\n+\s*(?:—\s*)?(?:phil|the bar salotto team|bar salotto team|management)\s*$/i, '')
+    .trim();
+}
+// "Thank you, {N}!" → "Thank you, Mark!"  or, for an anonymous guest, "Thank you!"
+function fillName(s, first) {
+  if (first) return s.replace(/\{N\}/g, first);
+  return s.replace(/,\s*\{N\}/g, '').replace(/\{N\},?\s*/g, '').replace(/\s{2,}/g, ' ').trim();
+}
+function clip(s, n) { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s; }
+function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function hash(s) { let h = 2166136261; for (const ch of String(s)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; }
+function pickWeighted(list, seed) {
+  const total = list.reduce((a, [, w]) => a + w, 0);
+  let r = seed % total;
+  for (const [v, w] of list) { if (r < w) return v; r -= w; }
+  return list[0][0];
+}
+
+// ── Locations ────────────────────────────────────────────────────────────────
+
 async function listAllLocations(token) {
   const out = [];
   const acctRes = await fetch(`${ACCT_API}/accounts`, { headers: { Authorization: `Bearer ${token}` } });
@@ -101,12 +471,8 @@ async function listAllLocations(token) {
         const addr = loc.storefrontAddress
           ? [loc.storefrontAddress.locality, loc.storefrontAddress.administrativeArea].filter(Boolean).join(', ')
           : '';
-        out.push({
-          path: `accounts/${accountId}/locations/${locId}`,
-          title: loc.title || '(unnamed location)',
-          address: addr,
-          account: acct.accountName || accountId,
-        });
+        out.push({ path: `accounts/${accountId}/locations/${locId}`, title: loc.title || '(unnamed location)',
+                   address: addr, account: acct.accountName || accountId });
       }
       pageToken = data.nextPageToken || '';
     } while (pageToken);
@@ -114,338 +480,10 @@ async function listAllLocations(token) {
   return out;
 }
 
-export async function onRequestOptions(context) {
-  return new Response(null, { status: 204, headers: corsHeaders(context.request) });
-}
+// ── Reply ────────────────────────────────────────────────────────────────────
 
-// ── Actions ─────────────────────────────────────────────────────────────────
-
-async function listReviews(token, locationPath, cors) {
-  const all = [];
-  let pageToken = '';
-  do {
-    const url = `${MB_V4}/${locationPath}/reviews?pageSize=50` +
-                (pageToken ? `&pageToken=${pageToken}` : '');
-    const res = await gfetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    if (!res.ok) {
-      const detail = await res.text();
-      return json({ error: 'reviews_fetch_failed', status: res.status, detail }, res.status, cors);
-    }
-    const data = await res.json();
-    (data.reviews || []).forEach(r => all.push(normalizeReview(r, locationPath)));
-    pageToken = data.nextPageToken || '';
-  } while (pageToken);
-
-  const answered   = all.filter(r => r.ownerReply);
-  const unanswered = all.filter(r => !r.ownerReply);
-
-  // Learn from Phil's real replies: build a corpus from answered reviews and
-  // generate a suggested reply for each unanswered one in his actual voice,
-  // with a 0–10 confidence ("match") score.
-  const corpus = answered
-    .filter(r => r.ownerReply && (r.comment || '').trim().length)
-    .map(r => ({ stars: r.stars, comment: r.comment, reply: r.ownerReply, reviewer: r.reviewer }));
-
-  unanswered.forEach(r => {
-    const s = buildSuggestion(r);
-    r.suggested = s.text;
-    r.matchScore = s.score;
-    r.care = s.care;
-  });
-
-  return json({
-    answered,
-    unanswered,
-    meta: { total: all.length, answered: answered.length, unanswered: unanswered.length,
-            locationPath, corpusSize: corpus.length },
-  }, 200, cors);
-}
-
-// ── Suggestion engine (learns from past replies) ──────────────────────────────
-
-const STOP = new Set(('the a an and or but for to of in on at is was were are be been have has had ' +
-  'we our you your i it this that they them so very really just with my me as at had also got out ' +
-  'their there here what when from than then too not no yes will would can could about into over').split(/\s+/));
-
-function tokenize(s) {
-  return [...new Set(String(s || '').toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/)
-    .filter(w => w.length > 2 && !STOP.has(w)))];
-}
-function firstNameOf(n) {
-  if (!n || /^a google user$/i.test(n)) return '';
-  return n.trim().split(/\s+/)[0];
-}
-function band(stars) {
-  if (stars == null) return 'pos';
-  if (stars >= 4) return 'pos';
-  if (stars === 3) return 'neu';
-  return 'neg';
-}
-
-// ── AI reply generation (Claude) ──────────────────────────────────────────────
-
-const REVIEW_SYSTEM =
-`You write Google review replies for Bar Salotto, a family-owned boutique Italian pizza bar in Arlington Heights, IL, on behalf of the owner.
-
-Your #1 job is SPECIFICITY. A reply that could be pasted under any review is a failure. Before writing, pick out the concrete things THIS reviewer named — a dish or pizza, a cocktail or drink, a server or staff member by name, the occasion (date night, birthday, family dinner), or a specific detail about the service or atmosphere — and build the reply around at least one of them, naming it explicitly.
-
-Voice and rules (follow exactly):
-- Warm, genuine, family-owned. Grateful without being over-effusive.
-- Ground every reply in details from THIS review only. Never invent a dish, drink, or name the reviewer didn't mention, and never carry over specifics from the example replies. If the review truly names nothing specific (rating only, or "great food"), stay warm and general rather than fabricating.
-- If the reviewer named a server or staff member, mention them by name and say you'll pass the kind words along.
-- Address the reviewer by first name when one is given ("Thank you, Sarah!"). If anonymous, open warmly without a name.
-- Positive (4-5 stars): 1-3 sentences. Thank them, name the specific thing they loved, invite them back. A light Italian touch ("Grazie!") is welcome but optional.
-- Mixed (3 stars): thank them, acknowledge the specific critique sincerely, signal it's noted, invite them back.
-- Negative (1-2 stars): lead with genuine empathy, no defensiveness, never argue facts publicly. Name the specific issue they raised, offer to make it right, and give the direct contact ciao@barsalotto.com. Keep it short and human.
-
-MENU ACCURACY:
-- A menu reference is provided. If the reviewer names a dish, pizza, pasta, or cocktail, use the EXACT spelling and capitalization from the menu (e.g. "Spicy Vodka", "Fig & Pig", "Wagyu-Veal Meatballs").
-- Only mention a menu item the reviewer actually brought up. Never suggest or name a dish they didn't mention.
-- Our chef is Chef Gary Baca — you may reference him warmly when it fits, but don't force it.
-
-HARD RULES:
-- NO sign-off of any kind. Do NOT end with "Phil", "— The Bar Salotto Team", "Management", "Warm regards", or any name/role. End on the last sentence of the reply itself.
-- No discount codes, freebies, or compensation offered publicly.
-- Output ONLY the reply text — no preamble, no quotation marks, no labels.`;
-
-function starWord(n) {
-  return ({ 1: 'one-star', 2: 'two-star', 3: 'three-star', 4: 'four-star', 5: 'five-star' })[n] || 'unrated';
-}
-
-async function aiGenerateReply({ reviewer, stars, comment, examples }, apiKey, model) {
-  const first = firstNameOf(reviewer);
-  const list = (examples || []).filter(e => e && e.reply);
-
-  // Pick the closest past reply (by keyword overlap with THIS review) as the tone
-  // anchor; the rest illustrate the general voice.
-  const rTokens = tokenize(comment);
-  let reference = null, bestOverlap = -1;
-  for (const e of list) {
-    const overlap = tokenize(e.comment).filter(t => rTokens.includes(t)).length;
-    if (overlap > bestOverlap) { bestOverlap = overlap; reference = e; }
-  }
-  const rest = list.filter(e => e !== reference).slice(0, 5);
-
-  const refBlock = reference
-    ? `CLOSEST PAST REPLY (use its warmth and structure as your starting point, then rewrite it to fit THIS review — do NOT keep its specific dishes/names):\nTheir ${starWord(reference.stars)} review: "${(reference.comment || '').slice(0, 600)}"\nOur reply: "${reference.reply}"\n\n`
-    : '';
-  const restBlock = rest.length
-    ? `More examples of our voice:\n` + rest.map((e, i) =>
-        `${i + 1}. (${starWord(e.stars)}) "${(e.comment || '').slice(0, 300)}" → "${e.reply}"`).join('\n') + '\n\n'
-    : '';
-
-  const sig = extractSignals(comment);
-  const sigHint = (sig.items.length || sig.staff.length || sig.occasion)
-    ? `Detected in this review — ${[
-        sig.items.length ? `menu items: ${sig.items.join(', ')}` : '',
-        sig.staff.length ? `staff named: ${sig.staff.join(', ')}` : '',
-        sig.occasion ? `occasion: ${sig.occasion}` : '',
-      ].filter(Boolean).join('; ')}. Weave these in (correct any misspellings against the menu). `
-    : `This review names nothing specific — keep it warm and general; do NOT invent a dish or detail. `;
-
-  const user =
-    refBlock + restBlock +
-    `THIS ${starWord(stars)} review${first ? ` from ${first}` : ' (anonymous)'}:\n"${comment || '(rating only, no text)'}"\n\n` +
-    sigHint + '\n\n' +
-    `Steps (internal):\n` +
-    `1. Note the specific things this reviewer named (dishes/drinks by exact menu name, server/staff, occasion, standout service or atmosphere). If none, note that.\n` +
-    `2. Write the reply: adopt the closest past reply's warmth, but ground it in step-1 specifics so it unmistakably belongs to THIS review. Address ${first || 'the guest'}${first ? ' by first name' : ''}. No sign-off.\n\n` +
-    `Output ONLY the final reply text (not the step-1 notes).`;
-
-  const menuRef = `MENU REFERENCE (exact names for spelling — reference only what the guest mentions):\n` +
-    `Chef: ${CHEF}.\nDishes: ${MENU_ITEMS.filter(n => !/Spritz|Mule|Gimlet|Negroni|Martini|Manhattan|Collins|Word|Slush|Sangria|Cooler|Maple|Old Fashioned/.test(n)).join(', ')}.\n` +
-    `Cocktails: ${MENU_ITEMS.filter(n => /Spritz|Mule|Gimlet|Negroni|Martini|Manhattan|Collins|Word|Slush|Sangria|Cooler|Maple|Old Fashioned/.test(n)).join(', ')}.`;
-
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      max_tokens: 500,
-      system: [
-        { type: 'text', text: REVIEW_SYSTEM },
-        { type: 'text', text: menuRef, cache_control: { type: 'ephemeral' } },
-      ],
-      messages: [{ role: 'user', content: user }],
-    }),
-  });
-  if (!res.ok) throw new Error('anthropic ' + res.status + ': ' + (await res.text()).slice(0, 180));
-  const data = await res.json();
-  if (data.stop_reason === 'refusal') throw new Error('model_refused');
-  const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
-  return sanitizeReply(text, firstNameOf(reviewer));
-}
-
-function sanitizeReply(text, currFirst) {
-  let t = String(text || '').trim().replace(/^["']|["']$/g, '').trim();
-  // Strip an accidental sign-off line at the end
-  t = t.replace(/\n+\s*(warm regards|best regards|best|sincerely|cheers|with gratitude|— ?the bar salotto team|the bar salotto team|management|phil)[\s,!.\-–—]*$/i, '').trim();
-  t = t.replace(/\n+\s*phil\b.*$/i, '').trim();
-  // Safety net on any leftover greeting-name mismatch
-  t = swapGreetingName(t, currFirst);
-  return t.replace(/\s{2,}/g, ' ').replace(/\s+([!.,?])/g, '$1').trim();
-}
-
-function buildSuggestion(review) {
-  const b = band(review.stars);
-  const first = firstNameOf(review.reviewer);
-  const sig = extractSignals(review.comment);
-
-  if (b === 'neg') return { text: carefulNegative(first, sig), score: 6, care: true };
-
-  const text = templateReply(first, b, sig);
-  // Confidence reflects how much we could ground the reply in THIS review.
-  let score = 4;
-  if (sig.items.length) score += 3;
-  if (sig.staff.length) score += 2;
-  if (sig.occasion)     score += 1;
-  if (!sig.items.length && !sig.staff.length && !sig.occasion && (review.comment || '').trim()) score = 5;
-  if (!(review.comment || '').trim()) score = 3; // rating-only
-  return { text: Math.min(score, 10) && text, score: Math.min(score, 10), care: false };
-}
-
-// ── Menu awareness (from the Bar Salotto knowledge base) ─────────────────────
-const CHEF = 'Chef Gary Baca';
-const MENU_ITEMS = [
-  // Small bites / boards
-  'Wagyu-Veal Meatballs','Stracciatella Toast','Mozzarella Fritta','Imported Burrata','Garlic Puffs','Crispy Eggplant Stack','Butcher Board',
-  // Salads
-  'Little Gem Caesar','La Salotto Chopped','Tuscan Kale','Hearts of Palm',
-  // Pasta / pesce
-  'Salmon Genovese','Spicy Vodka','Classic Bolognese','Broccolini Pesto','Shrimp Scampi','Spaghetti & Clams','Truffle Tortellacci',
-  // Pizza
-  "Grandma's Pie",'Margherita','Florentine','Sausage','Mushroom','Spicy Soppressata','Tadella','The Salotto','Fig & Pig','Pepperoni',
-  // Desserts
-  'Tiramisu','Affogato','Kiki Skillet','Cinnamon Sugar Puffs','Italian Rainbow Cake',
-  // Cocktails
-  'Hugo Spritz','Mango Mule','Basil Gimlet','Grapefruit Aperol Spritz','Bar Salotto Old Fashioned','Negroni','Espresso Martini','Black Manhattan','Watermelon Cooler','Smoke + Maple','Blood Orange Collins','Last Word','Boozy Slush','House Sangria',
-];
-// Generic food/drink nouns → the display phrase we use if a specific item wasn't named.
-const GENERIC_TERMS = [
-  ['pizza','pizza'],['pizzas','pizzas'],['pasta','pasta'],['meatball','meatballs'],['meatballs','meatballs'],
-  ['salad','salad'],['cocktail','cocktails'],['cocktails','cocktails'],['wine','wine'],['dessert','dessert'],
-  ['bolognese','Bolognese'],['vodka','Spicy Vodka'],['burrata','burrata'],['tiramisu','Tiramisu'],['gnocchi','gnocchi'],
-  ['bruschetta','bruschetta'],['calamari','calamari'],['espresso martini','Espresso Martini'],['margherita','Margherita'],
-];
-const SERVER_CUE = /\b(server|waiter|waitress|bartender|host|hostess|took (?:great )?care|took care of us|our (?:server|waiter|bartender))\b/i;
-
-function extractSignals(comment) {
-  const text = String(comment || '');
-  const low = text.toLowerCase();
-  const items = [];
-  for (const name of MENU_ITEMS) {
-    if (low.includes(name.toLowerCase()) && !items.includes(name)) items.push(name);
-  }
-  if (items.length < 2) {
-    for (const [term, phrase] of GENERIC_TERMS) {
-      if (low.includes(term) && !items.some(i => i.toLowerCase() === phrase.toLowerCase())) { items.push(phrase); if (items.length >= 3) break; }
-    }
-  }
-  // Staff: capitalized names appearing in a sentence that mentions a server cue.
-  const staff = [];
-  const reviewerCommon = new Set(['We','Our','The','This','That','It','They','Bar','Salotto','Grazie','Great','Excellent','Amazing','Best']);
-  for (const sentence of text.split(/[.!?]+/)) {
-    if (!SERVER_CUE.test(sentence)) continue;
-    for (const m of sentence.matchAll(/\b([A-Z][a-z]{2,})\b/g)) {
-      const n = m[1];
-      if (!reviewerCommon.has(n) && !staff.includes(n) && staff.length < 2) staff.push(n);
-    }
-  }
-  // Occasion
-  let occasion = '';
-  if (/\bbirthday\b/i.test(low)) occasion = 'birthday celebration';
-  else if (/\banniversary\b/i.test(low)) occasion = 'anniversary';
-  else if (/\bdate night\b/i.test(low)) occasion = 'date night';
-  else if (/\b(wedding|rehearsal|engagement)\b/i.test(low)) occasion = 'special occasion';
-  else if (/\b(first time|first visit)\b/i.test(low)) occasion = 'first visit';
-  else if (/\b(family|kids|children)\b/i.test(low)) occasion = 'family dinner';
-  return { items: items.slice(0, 3), staff, occasion };
-}
-
-function listJoin(a) {
-  if (a.length <= 1) return a[0] || '';
-  if (a.length === 2) return `${a[0]} and ${a[1]}`;
-  return `${a.slice(0, -1).join(', ')}, and ${a[a.length - 1]}`;
-}
-
-function templateReply(first, b, sig) {
-  const hi = first ? `Thank you so much, ${first}!` : 'Thank you so much!';
-  const bits = [];
-  if (sig.items.length) {
-    bits.push(`we're thrilled the ${listJoin(sig.items)} ${sig.items.length > 1 ? 'were' : 'was'} a highlight`);
-  } else if (sig.occasion) {
-    bits.push(`we're so glad we could be part of your ${sig.occasion}`);
-  } else {
-    bits.push(`we're so glad you enjoyed your visit to Bar Salotto`);
-  }
-  if (sig.staff.length) {
-    bits.push(`we'll be sure to pass your kind words along to ${listJoin(sig.staff)}`);
-  }
-  let mid = bits.join(', and ');
-  mid = mid.charAt(0).toUpperCase() + mid.slice(1) + '.';
-  const close = b === 'neu'
-    ? `We've noted your feedback and would love the chance to make your next visit even better.`
-    : `We can't wait to welcome you back!`;
-  return `${hi} ${mid} ${close}`;
-}
-
-// Words that can follow a greeting comma but are NOT a person's name.
-const NOT_A_NAME = new Set(['We','Your','Our','Thank','Thanks','Grazie','It','The','You','Please',
-  'So','What','Hope','And','But','As','This','That','I','Ciao','Hello','Hi']);
-
-function adaptReply(reply, pastFirst, currFirst) {
-  let t = String(reply || '');
-
-  // 1) If we know the past reviewer's display name, swap every occurrence.
-  if (pastFirst) {
-    const esc = pastFirst.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (currFirst) t = t.replace(new RegExp(`\\b${esc}\\b`, 'g'), currFirst);
-    else t = t.replace(new RegExp(`,?\\s*\\b${esc}\\b`, 'g'), '');
-  }
-
-  // 2) Catch a name baked into the greeting that did NOT match the display name
-  //    (e.g. the past reviewer showed as "A Google user" but Phil typed a name):
-  //    "...incredible review, Chrystal!"  /  "Thank you, Di, your..."
-  t = swapGreetingName(t, currFirst);
-
-  return t.replace(/\s{2,}/g, ' ').replace(/\s+([!.,?])/g, '$1').trim();
-}
-
-function swapGreetingName(text, currFirst) {
-  const re = /([,]\s*)([A-Z][a-z]+)([!.,])/;
-  const m = text.match(re);
-  if (!m) return text;
-  const name = m[2];
-  if (NOT_A_NAME.has(name)) return text;        // don't touch ordinary words
-  if (currFirst && name === currFirst) return text;
-  if (currFirst) return text.replace(re, `$1${currFirst}$3`);
-  // anonymous reviewer → drop ", Name" but keep the punctuation
-  return text.replace(re, (full, pre, nm, punc) => pre.replace(/[,]\s*$/, '') + punc);
-}
-
-function carefulNegative(name, sig) {
-  const n = name ? `, ${name}` : '';
-  const issue = (sig && sig.items && sig.items.length)
-    ? ` We're sorry the ${listJoin(sig.items)} didn't live up to what we hope to serve.`
-    : '';
-  return `We're so sorry to hear about your experience${n} — this isn't the standard we hold ourselves to.${issue} ` +
-    `We take your feedback seriously and would genuinely like to make it right; please reach out to us at ` +
-    `ciao@barsalotto.com so we can follow up personally.`;
-}
-function defaultPositive(name) {
-  const n = name ? `, ${name}` : '';
-  return `Thank you so much${n}! We're thrilled you enjoyed your visit to Bar Salotto — it means the world to ` +
-    `our family, and we can't wait to welcome you back.`;
-}
-
-async function replyToReview(token, reviewName, comment, cors) {
-  if (!reviewName || !comment) {
-    return json({ error: 'missing_fields', need: ['reviewName', 'comment'] }, 400, cors);
-  }
+async function replyToReview(token, reviewName, comment, cors, env) {
+  if (!reviewName || !comment) return json({ error: 'missing_fields', need: ['reviewName', 'comment'] }, 400, cors);
   const res = await gfetch(`${MB_V4}/${reviewName}/reply`, {
     method: 'PUT',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -458,19 +496,19 @@ async function replyToReview(token, reviewName, comment, cors) {
       : `reply_failed (${res.status})`;
     return json({ error: 'reply_failed', status: res.status, message: msg, detail }, res.status, cors);
   }
+  if (env && env.BS_KV) { try { await env.BS_KV.delete(draftKey(reviewName.split('/').pop())); } catch {} }
   return json({ ok: true }, 200, cors);
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+// ── Helpers: Google ──────────────────────────────────────────────────────────
 
 // Google's My Business v4 API intermittently returns 503/429/5xx under load.
-// Retry those a few times with exponential backoff before surfacing an error.
 async function gfetch(url, opts = {}, tries = 4) {
   let last;
   for (let i = 0; i < tries; i++) {
     last = await fetch(url, opts);
     if (last.status !== 503 && last.status !== 429 && last.status < 500) return last;
-    if (i < tries - 1) await new Promise(r => setTimeout(r, 400 * Math.pow(2, i))); // 400,800,1600ms
+    if (i < tries - 1) await new Promise(r => setTimeout(r, 400 * Math.pow(2, i)));
   }
   return last;
 }
@@ -498,30 +536,21 @@ async function getCredentials(env) {
 }
 
 async function resolveLocation(env, token) {
-  // Cached?
   if (env.BS_KV) {
     const cached = await env.BS_KV.get('bs:gbp:location');
     if (cached) return cached;
   }
-
-  // 1. First account
-  const acctRes = await fetch(`${ACCT_API}/accounts`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const acctRes = await fetch(`${ACCT_API}/accounts`, { headers: { Authorization: `Bearer ${token}` } });
   if (!acctRes.ok) throw new Error(`accounts ${acctRes.status}: ${await acctRes.text()}`);
   const accounts = (await acctRes.json()).accounts || [];
   if (!accounts.length) throw new Error('no_accounts');
-  const accountId = accounts[0].name.split('/')[1]; // "accounts/{id}"
-
-  // 2. First location under that account
-  const locUrl = `${INFO_API}/accounts/${accountId}/locations?readMask=name,title&pageSize=10`;
-  const locRes = await fetch(locUrl, { headers: { Authorization: `Bearer ${token}` } });
+  const accountId = accounts[0].name.split('/')[1];
+  const locRes = await fetch(`${INFO_API}/accounts/${accountId}/locations?readMask=name,title&pageSize=10`,
+    { headers: { Authorization: `Bearer ${token}` } });
   if (!locRes.ok) throw new Error(`locations ${locRes.status}: ${await locRes.text()}`);
   const locations = (await locRes.json()).locations || [];
   if (!locations.length) throw new Error('no_locations');
-  const locationId = locations[0].name.split('/').pop(); // "locations/{id}"
-
-  const path = `accounts/${accountId}/locations/${locationId}`;
+  const path = `accounts/${accountId}/locations/${locations[0].name.split('/').pop()}`;
   if (env.BS_KV) await env.BS_KV.put('bs:gbp:location', path, { expirationTtl: 86400 });
   return path;
 }
@@ -538,10 +567,7 @@ async function refreshAccessToken({ client_id, client_secret, refresh_token }) {
 
 function corsHeaders(request) {
   const origin = request.headers.get('Origin') || '';
-  const allowed = [
-    'https://barsalottoautoresponders.pages.dev',
-    'http://localhost', 'http://127.0.0.1',
-  ];
+  const allowed = ['https://barsalottoautoresponders.pages.dev', 'http://localhost', 'http://127.0.0.1'];
   return {
     'Access-Control-Allow-Origin': allowed.includes(origin) ? origin : allowed[0],
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -550,8 +576,5 @@ function corsHeaders(request) {
 }
 
 function json(data, status = 200, extra = {}) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { 'Content-Type': 'application/json', ...extra },
-  });
+  return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json', ...extra } });
 }
